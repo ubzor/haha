@@ -1,0 +1,71 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// Подписчик (telegram-чат). active=false — после /stop, строка с историей сохраняется.
+model User {
+  id        Int      @id @default(autoincrement())
+  chatId    BigInt   @unique
+  username  String?
+  firstName String?
+  active    Boolean  @default(true)
+  // параметры поиска hh.ru
+  query     String   @default("Full Stack JS/TS")
+  area      String   @default("") // id региона hh.ru, "" = все
+  salary    Int      @default(0) // мин. зарплата, 0 = без фильтра
+  maxPages  Int      @default(2)
+  // имя браузерного профиля (папка в PROFILES_DIR). null = профиль владельца (user1).
+  // Один профиль = один залогиненный аккаунт hh.ru.
+  profile   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  seen Seen[]
+  runs Run[]
+}
+
+// Все сфетченные вакансии (глобальный кэш, пересвеживается при каждом фетче).
+model Vacancy {
+  id          String   @id // id вакансии hh.ru
+  title       String
+  employer    String
+  salary      Int? // в рублях
+  experience  String? // "6+", "3-6"
+  address     String?
+  url         String
+  firstSeenAt DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  seenIn Seen[]
+}
+
+// Кто какую вакансию уже получил. Дедупликация на подписчика, а не глобальная.
+model Seen {
+  userId    Int
+  vacancyId String
+  pushedAt  DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vacancy Vacancy @relation(fields: [vacancyId], references: [id], onDelete: Cascade)
+
+  @@id([userId, vacancyId])
+}
+
+// Журнал циклов поиска: мониторинг/отладка.
+model Run {
+  id         Int      @id @default(autoincrement())
+  userId     Int
+  startedAt  DateTime @default(now())
+  durationMs Int
+  total      Int? // «Найдено всего» по словам hh.ru
+  found      Int // сколько карточек собрали
+  pushed     Int // сколько новых отправили в telegram
+  error      String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}

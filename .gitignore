@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+prisma/hh.db*
+profiles/
+src/generated/
+*.log
