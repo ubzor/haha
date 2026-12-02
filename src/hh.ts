@@ -214,6 +214,27 @@ function expectedCards(total: number | null, pageNum: number): number | null {
 }
 
 /**
+ * Лёгкая сверка выдачи для /stats: открыть первую страницу базового поиска и
+ * почитать счётчик «Найдено N вакансий» (он в SSR). Карточки не парсим,
+ * курсор не трогаем. Null — если hh.ru не отдал счётчик.
+ */
+export async function peekTotal(profile: string): Promise<number | null> {
+  const ctx = await getProfile(profile);
+  const page = await ctx.newPage();
+  try {
+    await page.goto(HH_SEARCH_BASE, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    let total = await readTotal(page);
+    if (total === null) {
+      await sleep(1500);
+      total = await readTotal(page);
+    }
+    return total;
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+/**
  * Поиск вакансий в браузере профиля: фиксированные фильтры (HH_SEARCH_BASE),
  * страницы startPage…startPage+maxPages-1, ранняя остановка при наборе
  * opts.freshLimit новых (не в opts.exclude). Навигация — только по ссылкам

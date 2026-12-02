@@ -14,6 +14,7 @@ const HELP = [
   "/start — подписаться",
   `/next [N] — прислать N новых вакансий (по умолчанию ${NEXT_DEFAULT})`,
   `/list [N] — просмотренные, не отфильтрованные (по умолчанию ${LIST_DEFAULT})`,
+  "/stats — сколько в поиске, просмотрено, «не интересует» и «на рассмотрении»",
   `/pages <число> — сколько страниц сканировать за один /next (1-10, по умолчанию ${DEFAULT_MAX_PAGES})`,
   "/status — текущие параметры",
   "/stop — отписаться",
@@ -51,11 +52,9 @@ export function formatVacancy(v: VacancyView, index: number): string {
   return parts.join("\n");
 }
 
-/** Сводка в конце /next: «новые N\nвсего X» (вторая строка — если total известен). */
-export function footerLine(n: number, total: number | null): string {
-  const lines = [`новые ${n}`];
-  if (total) lines.push(`всего ${total.toLocaleString("ru-RU")}`);
-  return lines.join("\n");
+/** Сводка в конце /next: «новые N». Общий total по выдаче смотрим в /stats. */
+export function footerLine(n: number): string {
+  return `новые ${n}`;
 }
 
 /** Кнопка «не интересует» под вакансией. */
@@ -119,6 +118,7 @@ export function createBot(
   token: string,
   db: PrismaClient,
   onRequestMore?: (chatId: number, count: number) => void,
+  onSearchTotal?: (profile: string) => Promise<number | null>,
 ) {
   const bot = new Bot(token, {
     client: {
@@ -250,6 +250,37 @@ export function createBot(
     } finally {
       listing.delete(chatId);
     }
+  });
+
+  bot.command("stats", async (ctx) => {
+    const u = await getUser(ctx);
+    if (!u) return;
+    const [seenCount, niCount] = await Promise.all([
+      db.seen.count({ where: { userId: u.id } }),
+      db.notInterested.count({ where: { userId: u.id } }),
+    ]);
+    // «В поиске» — живой total с hh.ru через профиль пользователя.
+    // Браузер/hh.ru не ответил — счётчики из БД всё равно показываем.
+    let totalLine: string;
+    try {
+      const total = onSearchTotal ? await onSearchTotal(u.profile ?? "user1") : null;
+      totalLine =
+        total !== null
+          ? `🔎 в поиске: ${total.toLocaleString("ru-RU")}`
+          : "🔎 в поиске: — (hh.ru не отдал выдачу)";
+    } catch (e) {
+      totalLine = `🔎 в поиске: — (${(e as Error).message})`;
+    }
+    console.log(`[tg] чат ${ctx.chat?.id}: /stats — просмотрено ${seenCount}, не интересует ${niCount}`);
+    void ctx.reply(
+      [
+        "📊 Статистика",
+        totalLine,
+        `👀 просмотрено: ${seenCount}`,
+        `❌ не интересует: ${niCount}`,
+        `📋 на рассмотрении: ${Math.max(0, seenCount - niCount)}`,
+      ].join("\n"),
+    );
   });
 
   bot.command("pages", async (ctx) => {

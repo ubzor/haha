@@ -1,7 +1,7 @@
 import "./proxy.js"; // должен быть первым: настраивает глобальный fetch до любых запросов
 import { dayKey, TG_OWNER_ID, TG_TOKEN } from "./config.js";
 import { prisma } from "./db.js";
-import { BrowserOfflineError, HhBlockedError, closeAllProfiles, searchVacancies, type Vacancy } from "./hh.js";
+import { BrowserOfflineError, HhBlockedError, closeAllProfiles, peekTotal, searchVacancies, type Vacancy } from "./hh.js";
 import { createBot, footerLine, sendNoPreview, sendVacancyBatch } from "./telegram.js";
 
 // Пер-юзерная блокировка: один /next за раз, повторные — «уже ищу»
@@ -9,7 +9,7 @@ const busy = new Set<number>();
 
 const bot = createBot(TG_TOKEN, prisma, (chatId, n) => {
   void handleMore(chatId, n);
-});
+}, (profile) => peekTotal(profile));
 
 /** Прочитать пользователя (для /next): активная строка или null. */
 async function loadUser(chatId: number) {
@@ -50,18 +50,14 @@ async function handleMore(chatId: number, n: number): Promise<void> {
     const pushed = vacancies.slice(0, n);
 
     if (pushed.length === 0) {
-      await sendNoPreview(
-        bot.api,
-        chatId,
-        `Новых вакансий не нашлось. Попробуйте позже.\n\n${footerLine(0, total)}`,
-      );
+      await sendNoPreview(bot.api, chatId, "Новых вакансий не нашлось. Попробуйте позже.");
     } else {
       // Сохраняем/обновляем карточки только то, что реально прислали
       for (const v of pushed) await upsertVacancy(v);
       await prisma.seen.createMany({ data: pushed.map((v) => ({ userId: u.id, vacancyId: v.id })) });
       // По сообщению на вакансию (кнопка «не интересует» под каждой);
       // сводка — отдельным сообщением в конце
-      await sendVacancyBatch(bot.api, chatId, pushed, footerLine(pushed.length, total));
+      await sendVacancyBatch(bot.api, chatId, pushed, footerLine(pushed.length));
     }
 
     // Курсор сохраняем только после успешного поиска: при ошибке повтор
