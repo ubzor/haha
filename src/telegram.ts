@@ -52,9 +52,13 @@ export interface VacancyView {
 
 /** Лимит текстового сообщения Telegram (с запасом). */
 const TG_MSG_LIMIT = 4000;
+/** Лимит rich-сообщения Telegram (с запасом от 32768). */
+const RICH_MSG_LIMIT = 32000;
 /** Длина текста описания в сообщении (первичная и после обреза). */
 const DESC_LEN = 1000;
 const DESC_LEN_SHORT = 300;
+/** Минимальная длина описания в сворачиваемом rich-блоке: короче — блок не показываем. */
+const RICH_DESC_MIN = 300;
 /** Сколько скиллов показывать после обреза. */
 const SKILLS_CAP = 6;
 
@@ -85,6 +89,14 @@ function clip(text: string, maxLen: number): string {
   return (sp > 0 ? cut.slice(0, sp) : cut).trimEnd() + "…";
 }
 
+/**
+ * Экранирование для rich-HTML: именованные сущности там ограничены
+ * (только &lt; &gt; &amp; и пара других), числовые — все.
+ */
+function richEscape(s: string): string {
+  return s.replace(/&/g, "&#38;").replace(/</g, "&#60;").replace(/>/g, "&#62;");
+}
+
 /** ISO → «ДД.ММ» (даты в сообщении). */
 function fmtDate(iso: string): string | null {
   const d = new Date(iso);
@@ -94,11 +106,12 @@ function fmtDate(iso: string): string | null {
 }
 
 /**
- * Текст карточки: показываем ВСЕ доступные данные (из details, если собраны);
- * если не влезает в лимит — обрезаем по ступеням: описание → скиллы → жёсткий
- * срез. Работает и для записи без details (старые данные) — как раньше.
+ * Строки карточки (без описания и URL) + текст описания — общее ядро для
+ * plain- и rich-форматов. Показываем ВСЕ доступные данные (из details, если
+ * собраны); работает и для записи без details (старые данные) — как раньше.
  */
-export function formatVacancy(v: VacancyView, index: number): string {
+function vacancyParts(v: VacancyView, index: number, skillsCap: number | null = null):
+  { lines: string[]; desc: string | null } {
   let d: any = null;
   if (v.details) {
     try {
@@ -107,54 +120,96 @@ export function formatVacancy(v: VacancyView, index: number): string {
       d = null;
     }
   }
-  const build = (descLen: number, skillsCap: number | null): string => {
-    const parts: string[] = [`${index}. ${v.title}`];
-    const employer = d?.companyName || v.employer;
-    if (employer) parts.push(d?.companyRating ? `${employer} (рейтинг ${d.companyRating})` : employer);
-    // зарплата: rich-текст со страницы, фолбэк — число из карточки поиска
-    if (d?.salaryText) {
-      parts.push(`💰 ${d.salaryText}${d.payFrequency ? ` · выплаты ${d.payFrequency}` : ""}`);
-    } else if (v.salary != null) {
-      parts.push(`💰 ${Number(v.salary).toLocaleString("ru-RU")} ₽/мес`);
-    } else {
-      parts.push("💰 зарплата не указана");
-    }
-    // опыт + тип занятости одной строкой (из details — «3–6 лет», «не требуется»;
-    // из карточки — сырое «6+», поэтому там дописываем «лет»)
-    const expBits = [
-      d?.experience ? `опыт ${d.experience}` : v.experience ? `опыт ${v.experience} лет` : null,
-      d?.employmentType ?? null,
-    ].filter(Boolean);
-    if (expBits.length > 0) parts.push(`📅 ${expBits.join(" · ")}`);
-    if (d?.hiringFormats?.length) parts.push(`📋 оформление: ${d.hiringFormats.join(", ")}`);
-    const schedBits = [
-      d?.schedule ? `график ${d.schedule}` : null,
-      d?.workHours ? `${d.workHours} часов` : null,
-    ].filter(Boolean);
-    if (schedBits.length > 0) parts.push(`🕒 ${schedBits.join(" · ")}`);
-    const addrBits = [v.address ?? d?.address ?? null, d?.addressStreet ?? null, d?.workFormat ?? null].filter(Boolean);
-    if (addrBits.length > 0) parts.push(`📍 ${addrBits.join(" · ")}`);
-    if (d?.skills?.length > 0) {
-      const skills =
-        skillsCap != null && d.skills.length > skillsCap
-          ? `${d.skills.slice(0, skillsCap).join(", ")} (+${d.skills.length - skillsCap})`
-          : d.skills.join(", ");
-      parts.push(`🛠 ${skills}`);
-    }
-    const dateBits = [
-      d?.publishedAt && fmtDate(d.publishedAt) ? `опубликована ${fmtDate(d.publishedAt)}` : null,
-      d?.expiresAt && fmtDate(d.expiresAt) ? `отклики до ${fmtDate(d.expiresAt)}` : null,
-    ].filter(Boolean);
-    if (dateBits.length > 0) parts.push(`🗓 ${dateBits.join(" · ")}`);
-    if (d?.description) parts.push(`📝 ${clip(htmlToText(d.description), descLen)}`);
-    parts.push(v.url);
-    return parts.join("\n");
-  };
-  let msg = build(DESC_LEN, null);
-  if (msg.length > TG_MSG_LIMIT) msg = build(DESC_LEN_SHORT, null);
-  if (msg.length > TG_MSG_LIMIT) msg = build(DESC_LEN_SHORT, SKILLS_CAP);
+  const lines: string[] = [`${index}. ${v.title}`];
+  const employer = d?.companyName || v.employer;
+  if (employer) lines.push(d?.companyRating ? `${employer} (рейтинг ${d.companyRating})` : employer);
+  // зарплата: rich-текст со страницы, фолбэк — число из карточки поиска
+  if (d?.salaryText) {
+    lines.push(`💰 ${d.salaryText}${d.payFrequency ? ` · выплаты ${d.payFrequency}` : ""}`);
+  } else if (v.salary != null) {
+    lines.push(`💰 ${Number(v.salary).toLocaleString("ru-RU")} ₽/мес`);
+  } else {
+    lines.push("💰 зарплата не указана");
+  }
+  // опыт + тип занятости одной строкой (из details — «3–6 лет», «не требуется»;
+  // из карточки — сырое «6+», поэтому там дописываем «лет»)
+  const expBits = [
+    d?.experience ? `опыт ${d.experience}` : v.experience ? `опыт ${v.experience} лет` : null,
+    d?.employmentType ?? null,
+  ].filter(Boolean);
+  if (expBits.length > 0) lines.push(`📅 ${expBits.join(" · ")}`);
+  if (d?.hiringFormats?.length) lines.push(`📋 оформление: ${d.hiringFormats.join(", ")}`);
+  const schedBits = [
+    d?.schedule ? `график ${d.schedule}` : null,
+    d?.workHours ? `${d.workHours} часов` : null,
+  ].filter(Boolean);
+  if (schedBits.length > 0) lines.push(`🕒 ${schedBits.join(" · ")}`);
+  const addrBits = [v.address ?? d?.address ?? null, d?.addressStreet ?? null, d?.workFormat ?? null].filter(Boolean);
+  if (addrBits.length > 0) lines.push(`📍 ${addrBits.join(" · ")}`);
+  if (d?.skills?.length > 0) {
+    const skills =
+      skillsCap != null && d.skills.length > skillsCap
+        ? `${d.skills.slice(0, skillsCap).join(", ")} (+${d.skills.length - skillsCap})`
+        : d.skills.join(", ");
+    lines.push(`🛠 ${skills}`);
+  }
+  const dateBits = [
+    d?.publishedAt && fmtDate(d.publishedAt) ? `опубликована ${fmtDate(d.publishedAt)}` : null,
+    d?.expiresAt && fmtDate(d.expiresAt) ? `отклики до ${fmtDate(d.expiresAt)}` : null,
+  ].filter(Boolean);
+  if (dateBits.length > 0) lines.push(`🗓 ${dateBits.join(" · ")}`);
+  const desc = d?.description ? htmlToText(d.description) : null;
+  return { lines, desc };
+}
+
+/** Plain-текст карточки (фолбэк для клиентов/сценариев без rich). */
+function renderPlain(v: VacancyView, index: number, descLen: number, skillsCap: number | null): string {
+  const { lines, desc } = vacancyParts(v, index, skillsCap);
+  const parts = [...lines];
+  if (desc) parts.push(`📝 ${clip(desc, descLen)}`);
+  parts.push(v.url);
+  return parts.join("\n");
+}
+
+/**
+ * Текст карточки (plain): описание — сниппет, при неувлезании в 4096 обрез по
+ * ступеням: описание → скиллы → жёсткий срез.
+ */
+export function formatVacancy(v: VacancyView, index: number): string {
+  let msg = renderPlain(v, index, DESC_LEN, null);
+  if (msg.length > TG_MSG_LIMIT) msg = renderPlain(v, index, DESC_LEN_SHORT, null);
+  if (msg.length > TG_MSG_LIMIT) msg = renderPlain(v, index, DESC_LEN_SHORT, SKILLS_CAP);
   if (msg.length > TG_MSG_LIMIT) msg = clip(msg, TG_MSG_LIMIT); // на практике недостижимо
   return msg;
+}
+
+/**
+ * Rich-сообщение (Bot API 10.1): карточка тем же составом, а описание — в
+ * сворачиваемом блоке <details> (по умолчанию свёрнуто, по клику — полное).
+ * Лимит 32768, так что кладём ВСЁ, что влезает: описание режем только если
+ * не влезает целиком; короче RICH_DESC_MIN — блок не показываем вовсе.
+ */
+export function formatVacancyRich(v: VacancyView, index: number): string {
+  const { lines, desc } = vacancyParts(v, index);
+  const [title, ...rest] = lines;
+  const body = `<b>${richEscape(title)}</b>${rest.length ? "<br>" + rest.map(richEscape).join("<br>") : ""}`;
+  const urlLine = `<p><a href="${richEscape(v.url)}">${richEscape(v.url)}</a></p>`;
+  const parts: string[] = [`<p>${body}</p>`];
+  if (desc) {
+    const wrap = (t: string) => `<details><summary>📝 Описание</summary><p>${t}</p></details>`;
+    let esc = richEscape(desc).replace(/\n/g, "<br>");
+    // сколько места на описание: всё сообщение минус остальной текст и обёртка
+    const budget = RICH_MSG_LIMIT - `<p>${body}</p>`.length - urlLine.length - wrap("").length;
+    let descBlock: string | null = wrap(esc);
+    if (esc.length > budget) {
+      const cutPlain = desc.length - (esc.length - budget) - 1; // запас на «…»
+      if (cutPlain < RICH_DESC_MIN) descBlock = null; // не влезает даже короткий
+      else descBlock = wrap(richEscape(clip(desc, cutPlain)).replace(/\n/g, "<br>"));
+    }
+    if (descBlock) parts.push(descBlock);
+  }
+  parts.push(urlLine);
+  return parts.join("");
 }
 
 /** Сводка в конце /next: «новые N». Общий total по выдаче смотрим в /stats. */
@@ -194,6 +249,38 @@ async function sendText(api: Api, chatId: number, text: string, markup?: InlineK
 export { sendText as sendNoPreview };
 
 /**
+ * Rich-сообщение (Bot API 10.1): нативные блоки, лимит 32768, клавиатура —
+ * как в обычном sendMessage. Ретраи по 429 — те же, что у sendText.
+ */
+async function sendRich(api: Api, chatId: number, html: string, markup?: InlineKeyboard): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await api.sendRichMessage(chatId, { html }, { reply_markup: markup });
+      return;
+    } catch (e) {
+      if (attempt >= 3) throw e;
+      const retryAfter = e instanceof GrammyError && e.error_code === 429 ? (e.parameters?.retry_after ?? 3) : 1;
+      console.log(`[tg] 429 от Telegram (чат ${chatId}) — жду ${retryAfter} с, попытка ${attempt + 1}/3`);
+      await sleep(retryAfter * 1000);
+    }
+  }
+}
+
+/**
+ * Вакансия: rich-сообщение (описание свёрнуто в <details>); если rich не ушёл
+ * (старая версия API/клиента, сбой) — фолбэк на обычный текст. /next не рвётся.
+ */
+async function sendVacancyMsg(api: Api, chatId: number, v: VacancyView, index: number): Promise<void> {
+  const markup = new InlineKeyboard([[{ text: NI_BUTTON, callback_data: `ni:${v.id}` }]]);
+  try {
+    await sendRich(api, chatId, formatVacancyRich(v, index), markup);
+  } catch (e) {
+    console.warn(`[tg] чат ${chatId}: rich-сообщение не ушло — фолбэк на обычный текст:`, e);
+    await sendText(api, chatId, formatVacancy(v, index), markup);
+  }
+}
+
+/**
  * Батч вакансий: по сообщению на вакансию (карточка + кнопка «не интересует»
  * под ней) плюс сводка (footer) отдельным последним сообщением. Последовательно:
  * порядок в чате сохраняется, темп — под лимит Telegram.
@@ -204,18 +291,15 @@ export async function sendVacancyBatch(
   items: VacancyView[],
   footer = "",
 ): Promise<void> {
-  const msgs = [
-    ...items.map((v, i) => ({ text: formatVacancy(v, i + 1), id: v.id as string | null })),
-    ...(footer ? [{ text: footer, id: null as string | null }] : []),
-  ];
   let first = true;
-  for (const m of msgs) {
+  for (const [i, v] of items.entries()) {
     if (!first) await sleep(SPACING_MS);
     first = false;
-    const markup = m.id
-      ? new InlineKeyboard([[{ text: NI_BUTTON, callback_data: `ni:${m.id}` }]])
-      : undefined;
-    await sendText(api, chatId, m.text, markup);
+    await sendVacancyMsg(api, chatId, v, i + 1);
+  }
+  if (footer) {
+    if (!first) await sleep(SPACING_MS);
+    await sendText(api, chatId, footer);
   }
 }
 
@@ -224,8 +308,7 @@ export async function sendVacancyBatch(
  * /next: шлём сразу после парсинга, не дожидаясь остального батча.
  */
 export async function sendVacancyOne(api: Api, chatId: number, v: VacancyView, index: number): Promise<void> {
-  const markup = new InlineKeyboard([[{ text: NI_BUTTON, callback_data: `ni:${v.id}` }]]);
-  await sendText(api, chatId, formatVacancy(v, index), markup);
+  await sendVacancyMsg(api, chatId, v, index);
 }
 
 export function createBot(
