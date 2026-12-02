@@ -39,6 +39,10 @@ model Vacancy {
   experience  String? // "6+", "3-6"
   address     String?
   url         String
+  // Полные данные со страницы вакансии (браузер, новая вкладка профиля) —
+  // JSON (VacancyDetails из hh.ts), внутри в т.ч. HTML описания.
+  // null — детали ещё не собраны (старые записи / страница не отдала контент).
+  details String?
   firstSeenAt DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

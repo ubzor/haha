@@ -43,7 +43,7 @@ async function handleMore(chatId: number, n: number): Promise<void> {
     const today = dayKey();
     const startPage = u.lastSearchDay === today ? u.searchPage : 0;
 
-    const { total, vacancies, nextPage } = await searchVacancies(
+    const { total, vacancies, nextPage, detailsFailed } = await searchVacancies(
       u.maxPages,
       { profile: u.profile ?? "user1", exclude: seen, freshLimit: n, startPage },
     );
@@ -67,7 +67,9 @@ async function handleMore(chatId: number, n: number): Promise<void> {
     await prisma.run.create({
       data: { userId: u.id, startedAt, durationMs: Date.now() - tStart, total, found: vacancies.length, pushed: pushed.length },
     });
-    console.log(`[hh] чат ${chatId}: /next ${n} (стр. ${startPage}) — новых ${vacancies.length}, прислано ${pushed.length}, курсор ${nextPage}`);
+    console.log(
+      `[hh] чат ${chatId}: /next ${n} (стр. ${startPage}) — новых ${vacancies.length}, прислано ${pushed.length}, детали ${pushed.length - detailsFailed}/${pushed.length}, курсор ${nextPage}`,
+    );
   } catch (e) {
     const msg =
       e instanceof BrowserOfflineError
@@ -99,6 +101,7 @@ async function upsertVacancy(v: Vacancy): Promise<void> {
     experience: v.experience,
     address: v.address,
     url: v.url,
+    details: v.details ?? null,
   };
   await prisma.vacancy.upsert({ where: { id: v.id }, update: data, create: { id: v.id, ...data } });
 }
