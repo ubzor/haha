@@ -1,33 +1,118 @@
-import { Bot, type Context } from "grammy";
-import { DEFAULT_SEARCH, NEXT_DEFAULT, TG_OWNER_ID, TG_USER_IDS, type SearchParams } from "./config.js";
+import { Bot, GrammyError, InlineKeyboard, type Api, type Context } from "grammy";
+import {
+  DEFAULT_MAX_PAGES,
+  HH_FILTERS_LABEL,
+  LIST_DEFAULT,
+  LIST_MAX,
+  NEXT_DEFAULT,
+  TG_OWNER_ID,
+  TG_USER_IDS,
+} from "./config.js";
 import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
-import type { Vacancy } from "./hh.js";
-
-const CITIES: Record<string, string> = {
-  "москва": "1",
-  "спб": "155",
-  "санкт-петербург": "155",
-  "петербург": "155",
-  "екатеринбург": "159",
-  "новосибирск": "156",
-  "казань": "152",
-};
 
 const HELP = [
   "/start — подписаться",
   `/next [N] — прислать N новых вакансий (по умолчанию ${NEXT_DEFAULT})`,
-  "/search <текст> — сменить запрос",
-  "/city <город|id> — город (москва, спб, екб, Новосиб, казань или id региона hh.ru)",
-  "/salary <число> — мин. зарплата в рублях (0 — без фильтра)",
-  "/pages <число> — сколько страниц выдачи сканировать (1-10, по умолчанию 2)",
+  `/list [N] — просмотренные, не отфильтрованные (по умолчанию ${LIST_DEFAULT})`,
+  `/pages <число> — сколько страниц сканировать за один /next (1-10, по умолчанию ${DEFAULT_MAX_PAGES})`,
   "/status — текущие параметры",
   "/stop — отписаться",
 ].join("\n");
 
-function describe(p: Pick<SearchParams, "query" | "area" | "salary" | "maxPages">): string {
-  const area = p.area ? ` | город: ${p.area}` : "";
-  const salary = p.salary ? ` | от ${p.salary.toLocaleString("ru-RU")} ₽` : "";
-  return `Запрос: «${p.query}»${area}${salary} | страниц: ${p.maxPages}`;
+function describe(u: { maxPages: number; searchPage: number; lastSearchDay: string | null }): string {
+  const cursor = u.lastSearchDay ? ` | курсор: стр. ${u.searchPage}` : "";
+  return `Фильтры: ${HH_FILTERS_LABEL} | страниц за /next: ${u.maxPages}${cursor}`;
+}
+
+/**
+ * Вакансия, как она показывается в сообщении. Совместимы и объект из hh.ts
+ * (salary: string), и строка из БД (salary: number) — в тексте числом или
+ * строкой не важно, форматируется через Number().
+ */
+export interface VacancyView {
+  id: string;
+  title: string;
+  employer: string;
+  salary: string | number | null;
+  experience: string | null;
+  address: string | null;
+  url: string;
+}
+
+/** Текст карточки в сообщении. */
+export function formatVacancy(v: VacancyView, index: number): string {
+  const salary = v.salary != null ? `${Number(v.salary).toLocaleString("ru-RU")} ₽/мес` : "зарплата не указана";
+  const parts = [`${index}. ${v.title}`];
+  if (v.employer) parts.push(v.employer);
+  parts.push(`💰 ${salary}`);
+  if (v.experience) parts.push(`📅 опыт ${v.experience} лет`);
+  if (v.address) parts.push(`📍 ${v.address}`);
+  parts.push(v.url);
+  return parts.join("\n");
+}
+
+/** Сводка в конце /next: «новые N\nвсего X» (вторая строка — если total известен). */
+export function footerLine(n: number, total: number | null): string {
+  const lines = [`новые ${n}`];
+  if (total) lines.push(`всего ${total.toLocaleString("ru-RU")}`);
+  return lines.join("\n");
+}
+
+/** Кнопка «не интересует» под вакансией. */
+const NI_BUTTON = "❌ Не интересует";
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Пауза между сообщениями батча: Telegram давит ~1 сообщение/с в личный чат,
+ * плюс ретраи по 429 (retry_after).
+ */
+const SPACING_MS = 200;
+
+/** Текст с выключенным превью ссылок: иначе TG рендерит первый URL как блок с картинкой. */
+async function sendText(api: Api, chatId: number, text: string, markup?: InlineKeyboard): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await api.sendMessage(chatId, text, {
+        link_preview_options: { is_disabled: true },
+        reply_markup: markup,
+      });
+      return;
+    } catch (e) {
+      if (attempt >= 3) throw e;
+      const retryAfter = e instanceof GrammyError && e.error_code === 429 ? (e.parameters?.retry_after ?? 3) : 1;
+      console.log(`[tg] 429 от Telegram (чат ${chatId}) — жду ${retryAfter} с, попытка ${attempt + 1}/3`);
+      await sleep(retryAfter * 1000);
+    }
+  }
+}
+
+export { sendText as sendNoPreview };
+
+/**
+ * Батч вакансий: по сообщению на вакансию (карточка + кнопка «не интересует»
+ * под ней) плюс сводка (footer) отдельным последним сообщением. Последовательно:
+ * порядок в чате сохраняется, темп — под лимит Telegram.
+ */
+export async function sendVacancyBatch(
+  api: Api,
+  chatId: number,
+  items: VacancyView[],
+  footer = "",
+): Promise<void> {
+  const msgs = [
+    ...items.map((v, i) => ({ text: formatVacancy(v, i + 1), id: v.id as string | null })),
+    ...(footer ? [{ text: footer, id: null as string | null }] : []),
+  ];
+  let first = true;
+  for (const m of msgs) {
+    if (!first) await sleep(SPACING_MS);
+    first = false;
+    const markup = m.id
+      ? new InlineKeyboard([[{ text: NI_BUTTON, callback_data: `ni:${m.id}` }]])
+      : undefined;
+    await sendText(api, chatId, m.text, markup);
+  }
 }
 
 export function createBot(
@@ -82,6 +167,9 @@ export function createBot(
     return u;
   }
 
+  // Чаты, у которых прямо сейчас стримится /list (защита от двойного запроса)
+  const listing = new Set<number>();
+
   bot.command("start", async (ctx) => {
     if (!ctx.chat) return;
     const chatId = BigInt(ctx.chat.id);
@@ -101,14 +189,11 @@ export function createBot(
             active: true,
             username: ctx.from?.username,
             firstName: ctx.from?.first_name,
-            query: DEFAULT_SEARCH.query,
-            area: DEFAULT_SEARCH.area,
-            salary: DEFAULT_SEARCH.salary,
-            maxPages: DEFAULT_SEARCH.maxPages,
+            maxPages: DEFAULT_MAX_PAGES,
           },
         });
     void ctx.reply(
-      `Готово! Я присылаю вакансии только по запросу:\n/next — прислать ${NEXT_DEFAULT} новых\n\n${describe(u)}\n\n${HELP}`,
+      `Готово! Я присылаю вакансии только по запросу:\n/next — прислать ${NEXT_DEFAULT} новых\n/list — просмотренные, не отфильтрованные\n\nКаждая вакансия — отдельным сообщением с кнопкой «не интересует»: нажатие отфильтрует её — больше не пришлю, в /list она не будет.\n\n${describe(u)}\n\n${HELP}`,
     );
   });
 
@@ -124,43 +209,47 @@ export function createBot(
       }
       n = parsed;
     }
-    void ctx.reply(`🔎 Ищу ${n} новых вакансий по запросу «${u.query}»…`);
+    void ctx.reply(`🔎 Ищу ${n} новых вакансий…`);
     onRequestMore?.(Number(u.chatId), n);
   });
 
-  bot.command("search", async (ctx) => {
+  bot.command("list", async (ctx) => {
     const u = await getUser(ctx);
     if (!u) return;
-    const q = (ctx.match ?? "").toString().trim();
-    if (!q) return ctx.reply("Формат: /search <текст запроса>");
-    await db.user.update({ where: { id: u.id }, data: { query: q } });
-    void ctx.reply(`Запрос: «${q}»`);
-  });
-
-  bot.command("city", async (ctx) => {
-    const u = await getUser(ctx);
-    if (!u) return;
-    const arg = (ctx.match ?? "").toString().trim().toLowerCase();
-    if (!arg) return ctx.reply("Формат: /city <город или id региона hh.ru>");
-    const area = CITIES[arg] ?? (/^\d+$/.test(arg) ? arg : null);
-    if (!area) {
-      const known = Object.keys(CITIES).filter((k) => k.length > 3).join(", ");
-      return ctx.reply(`Город «${arg}» не найден. Понимаю: ${known}, либо передайте id региона из ссылки hh.ru`);
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+    const arg = (ctx.match ?? "").toString().trim();
+    let n = LIST_DEFAULT;
+    if (arg) {
+      const parsed = Number(arg);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > LIST_MAX) {
+        return ctx.reply(`Формат: /list [число] — от 1 до ${LIST_MAX} (по умолчанию ${LIST_DEFAULT})`);
+      }
+      n = parsed;
     }
-    await db.user.update({ where: { id: u.id }, data: { area } });
-    void ctx.reply(`Город: id=${area}`);
-  });
-
-  bot.command("salary", async (ctx) => {
-    const u = await getUser(ctx);
-    if (!u) return;
-    const raw = (ctx.match ?? "").toString().trim().replace(/\s/g, "");
-    if (!raw) return ctx.reply("Формат: /salary <число в рублях> (0 — убрать фильтр)");
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0) return ctx.reply("Это не похоже на число, попробуйте /salary 150000");
-    const salary = Math.round(n);
-    await db.user.update({ where: { id: u.id }, data: { salary } });
-    void ctx.reply(salary ? `Мин. зарплата: ${salary.toLocaleString("ru-RU")} ₽` : "Фильтр по зарплате снят");
+    if (listing.has(chatId)) {
+      return void ctx.reply("Уже показываю — подождите немного");
+    }
+    listing.add(chatId);
+    try {
+      const marked = await db.notInterested.findMany({ where: { userId: u.id }, select: { vacancyId: true } });
+      const where: Prisma.SeenWhereInput = { userId: u.id };
+      if (marked.length > 0) where.vacancyId = { notIn: marked.map((m) => m.vacancyId) };
+      const rows = await db.seen.findMany({
+        where,
+        select: { vacancy: true },
+        orderBy: { pushedAt: "asc" }, // старые сверху — очередь на разбор
+        take: n,
+      });
+      if (rows.length === 0) {
+        await ctx.reply("Просмотренных, не отфильтрованных вакансий нет ✅");
+        return;
+      }
+      console.log(`[tg] чат ${chatId}: /list — показываю ${rows.length}`);
+      await sendVacancyBatch(ctx.api, chatId, rows.map((r) => r.vacancy));
+    } finally {
+      listing.delete(chatId);
+    }
   });
 
   bot.command("pages", async (ctx) => {
@@ -170,7 +259,7 @@ export function createBot(
     const n = Number(arg);
     if (!Number.isInteger(n) || n < 1 || n > 10) return ctx.reply("Формат: /pages <число от 1 до 10>");
     await db.user.update({ where: { id: u.id }, data: { maxPages: n } });
-    void ctx.reply(`Страниц выдачи: ${n}`);
+    void ctx.reply(`Страниц за один /next: ${n}`);
   });
 
   bot.command("status", async (ctx) => {
@@ -188,20 +277,52 @@ export function createBot(
 
   bot.command("help", (ctx) => void ctx.reply(HELP));
 
+  /**
+   * Кнопка «не интересует» под вакансией (одна на сообщение, у старых
+   * сообщений /next — несколько в одной клавиатуре; callback_data у всех
+   * «ni:<id>»). Отметка в БД, нажатая кнопка — заблокированная 🚫.
+   * Текст сообщения не трогаем; клавиатуру перекладываем из текущей — без
+   * состояния в памяти, работает после перезапуска бота.
+   */
+  bot.on("callback_query", async (ctx) => {
+    const m = /^ni:(.+)$/.exec(ctx.callbackQuery.data ?? "");
+    const msg = ctx.callbackQuery.message;
+    const from = ctx.from;
+    if (!m || !msg || !from) return;
+    const vacancyId = m[1];
+
+    const u = await db.user.findFirst({ where: { chatId: BigInt(from.id) } });
+    if (!u) return;
+
+    const rows = msg.reply_markup?.inline_keyboard ?? [];
+    const pressed = rows.find(
+      (row) => row.some((b) => "callback_data" in b && b.callback_data === `ni:${vacancyId}`),
+    );
+    if (!pressed) return; // не наше сообщение
+
+    await db.notInterested.upsert({
+      where: { userId_vacancyId: { userId: u.id, vacancyId } },
+      update: {},
+      create: { userId: u.id, vacancyId },
+    });
+    await ctx.answerCallbackQuery();
+    console.log(`[tg] чат ${from.id}: вакансия ${vacancyId} — «не интересует»`);
+
+    const kb = new InlineKeyboard(
+      rows.map((row) =>
+        row.map((b) =>
+          "callback_data" in b && b.callback_data === `ni:${vacancyId}`
+            ? InlineKeyboard.disabled(b.text.replace("❌", "🚫"))
+            : b,
+        ),
+      ),
+    );
+    await ctx.editMessageReplyMarkup({ reply_markup: kb });
+  });
+
   bot.catch((err) => {
     console.error("[tg] ошибка:", err.error);
   });
 
   return bot;
-}
-
-export function formatVacancy(v: Vacancy, index: number): string {
-  const salary = v.salary ? `${Number(v.salary).toLocaleString("ru-RU")} ₽/мес` : "зарплата не указана";
-  const parts = [`${index}. ${v.title}`];
-  if (v.employer) parts.push(v.employer);
-  parts.push(`💰 ${salary}`);
-  if (v.experience) parts.push(`📅 опыт ${v.experience} лет`);
-  if (v.address) parts.push(`📍 ${v.address}`);
-  parts.push(v.url);
-  return parts.join("\n");
 }

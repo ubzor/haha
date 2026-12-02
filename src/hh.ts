@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright";
-import { PROFILES_DIR, type SearchParams } from "./config.js";
+import { HH_CARDS_PER_PAGE, HH_SEARCH_BASE, PROFILES_DIR } from "./config.js";
 
 export interface Vacancy {
   id: string;
@@ -13,8 +13,9 @@ export interface Vacancy {
 }
 
 export interface SearchResult {
-  total: number | null;
+  total: number | null; // «Найдено N вакансий» по фильтрам
   vacancies: Vacancy[]; // при opts.exclude — только НОВЫЕ (не из exclude)
+  nextPage: number; // с какой страницы начать следующий запуск (курсор)
 }
 
 export interface SearchOptions {
@@ -22,8 +23,10 @@ export interface SearchOptions {
   profile?: string;
   /** Вакансии, которые уже отправляли: в результат их не включать. */
   exclude?: Set<string>;
-  /** Остановиться, как только наберём столько новых (не сканировать лишние страницы). */
+  /** Остановиться, как только наберём столько новых (не сканировать лишнее). */
   freshLimit?: number;
+  /** С какой страницы начать (курсор из прошлого запуска). 0 = первая. */
+  startPage?: number;
 }
 
 /** hh.ru отдал не выдачу (капча/антибот). */
@@ -79,29 +82,100 @@ export async function closeAllProfiles(): Promise<void> {
   contexts.clear();
 }
 
-function searchUrl(p: SearchParams, page: number): string {
-  const u = new URL("https://hh.ru/search/vacancy");
-  if (p.query) u.searchParams.set("text", p.query);
-  if (p.area) u.searchParams.set("area", p.area);
-  if (p.salary > 0) u.searchParams.set("salary", String(p.salary));
-  if (page > 0) u.searchParams.set("page", String(page));
-  return u.toString();
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const CARD_SEL = "article[data-qa='vacancy-serp__vacancy']";
+
+/**
+ * Случайная пауза перед переходом на другую страницу — чтобы листание
+ * не выглядело как серию мгновенных запросов.
+ */
+function humanDelay(): Promise<void> {
+  return sleep(1500 + Math.random() * 3000); // 1.5–4.5 с
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Прямой URL страницы как фолбэк (без search_session_id — проверено, работает). */
+function directPageUrl(page: number): string {
+  return page > 0 ? `${HH_SEARCH_BASE}&page=${page}` : HH_SEARCH_BASE;
+}
 
-async function extractPage(page: Page): Promise<SearchResult> {
-  const total = await page
+/**
+ * Дождаться полной отрисовки выдачи: hh.ru сначала рендерит ~20 карточек,
+ * остальные подгружаются ещё примерно за 1 с (по таймеру, не по скроллу).
+ * Ждём, пока счётчик достигнет ожидаемого (expected), либо перестанет меняться
+ * 1.5 с (последняя страница, total неизвестен). Таймаут 15 с.
+ */
+async function waitForCards(page: Page, expected: number | null): Promise<number> {
+  const t0 = Date.now();
+  let last = -1;
+  let lastChangedAt = t0;
+  while (Date.now() - t0 < 15_000) {
+    const n = await page.locator(CARD_SEL).count();
+    if (expected !== null && n >= expected) return n;
+    if (n !== last) {
+      last = n;
+      lastChangedAt = Date.now();
+    } else if (n > 0 && Date.now() - lastChangedAt > 1_500) {
+      return n;
+    }
+    await sleep(400);
+  }
+  return last;
+}
+
+/** Заголовок «Найдено N вакансий» (есть в сайдбаре на каждой странице). */
+async function readTotal(page: Page): Promise<number | null> {
+  return page
     .locator("text=/Найдено\\s+\\d+\\s+ваканси/i")
     .first()
     .textContent({ timeout: 3000 })
     .then((t) => (t ? Number(/(\d+)/.exec(t)?.[1]) ?? null : null))
     .catch(() => null);
+}
 
+/**
+ * Ссылка на следующую страницу из пагинации внизу (как человек кликает):
+ *  1. стрелка «вперёд» a[data-qa='pager-next'] — есть, когда страниц много;
+ *  2. иначе номер следующей страницы a[data-qa='pager-page'] (href уже несёт
+ *     search_session_id + hhtmFrom — ровно то, что отдаёт hh.ru).
+ * Null — ссылки нет (последняя страница / разметка изменилась).
+ */
+async function nextPageHref(page: Page, pageNum: number): Promise<string | null> {
+  const arrow = page.locator("a[data-qa='pager-next']").first();
+  if (await arrow.count()) {
+    const h = await arrow.getAttribute("href");
+    if (h) return h;
+  }
+  // ВАЖНО: внутри колбэка нет function-bindings и функций-аргументов —
+  // tsx/esbuild ломает сериализацию Playwright (__name / serialize).
+  const hrefs = await page.$$eval("a[data-qa='pager-page']", (els) =>
+    els.map((el) => el.getAttribute("href") ?? ""),
+  );
+  for (const h of hrefs) {
+    const m = /(?:[?&])page=(\d+)/.exec(h);
+    if (m && Number(m[1]) === pageNum + 1) return h;
+  }
+  return null;
+}
+
+/**
+ * Открыть url и дождаться полной отрисовки выдачи.
+ * Возвращает сколько карточек на странице (0 — конец выдачи / блок).
+ */
+async function openSearchPage(page: Page, url: string, expected: number | null): Promise<number> {
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  return waitForCards(page, expected);
+}
+
+/**
+ * Карточки со страницы. Выдача рендерится сервером, до отрисовки всех
+ * карточек должно пройти waitForCards.
+ */
+async function extractCards(page: Page): Promise<Vacancy[]> {
   // ВАЖНО: внутри колбэка не должно быть function-bindings (const f = () => ...)
   // и функций-аргументов: tsx/esbuild ломает сериализацию Playwright (__name / serialize).
   // Здесь собираем «сырые» данные, а чищаем пробелы на стороне Node.
-  const raw = await page.$$eval("article[data-qa='vacancy-serp__vacancy']", (cards) =>
+  const raw = await page.$$eval(CARD_SEL, (cards) =>
     cards.map((card) => {
         const link = card.querySelector("a[data-qa='serp-item__title']") as HTMLAnchorElement | null;
         const href = link?.getAttribute("href") ?? "";
@@ -125,66 +199,99 @@ async function extractPage(page: Page): Promise<SearchResult> {
     }),
   );
 
-  const vacancies = raw.map((v) => ({
+  return raw.map((v) => ({
     ...v,
     title: v.title.replace(/\s+/g, " ").trim(),
     employer: v.employer.replace(/\s+/g, " ").trim(),
     address: v.address.replace(/\s+/g, " ").trim() || null,
   }));
+}
 
-  return { total, vacancies };
+/** Ожидаемое число карточек на странице, если total известен (0 — за концом выдачи). */
+function expectedCards(total: number | null, pageNum: number): number | null {
+  if (total === null) return null;
+  return Math.max(0, Math.min(HH_CARDS_PER_PAGE, total - pageNum * HH_CARDS_PER_PAGE));
 }
 
 /**
- * Поиск вакансий в браузере профиля: страницы 0..maxPages-1, ранняя остановка
- * при наборе opts.freshLimit новых (не в opts.exclude).
+ * Поиск вакансий в браузере профиля: фиксированные фильтры (HH_SEARCH_BASE),
+ * страницы startPage…startPage+maxPages-1, ранняя остановка при наборе
+ * opts.freshLimit новых (не в opts.exclude). Навигация — только по ссылкам
+ * пагинации внизу (href с search_session_id), прямой url — лишь фолбэк.
  * Бросает HhBlockedError, если hh.ru не отдал выдачу (капча/антибот),
  * и BrowserOfflineError, если профиль не запустить.
  */
-export async function searchVacancies(params: SearchParams, opts: SearchOptions = {}): Promise<SearchResult> {
+export async function searchVacancies(
+  maxPages: number,
+  opts: SearchOptions = {},
+): Promise<SearchResult> {
   const ctx = await getProfile(opts.profile ?? "user1");
   const page = await ctx.newPage();
   const fresh: Vacancy[] = [];
   let total: number | null = null;
+  const start = Math.max(0, opts.startPage ?? 0);
+  let cursor = start; // страница для следующего запуска
   try {
-    for (let p = 0; p < params.maxPages; p++) {
-      await page.goto(searchUrl(params, p), {
-        waitUntil: "domcontentloaded",
-        timeout: 45_000,
-      });
-      // Выдача рендерится сервером, но даём странице немного догреться
-      await page
-        .waitForSelector("article[data-qa='vacancy-serp__vacancy']", { timeout: 15_000 })
-        .catch(() => {});
+    // 1) Открываем первую страницу базовой ссылкой (без page=).
+    let url = HH_SEARCH_BASE;
+    let atPage = 0;
+    await openSearchPage(page, url, null);
 
-      const res = await extractPage(page);
-      if (res.vacancies.length === 0) {
+    // 2) Если продолжаем с более глубокой страницы — добираемся кликами по
+    //    пагинации (как человек), промежуточные страницы не парсим.
+    while (atPage < start) {
+      const href = await nextPageHref(page, atPage);
+      await humanDelay();
+      if (href) {
+        url = new URL(href, page.url()).toString();
+      } else {
+        // цепочка оборвалась (конец выдачи / разметка изменилась) — прямой url
+        url = directPageUrl(start);
+      }
+      const n = await openSearchPage(page, url, null);
+      if (!href || n === 0) break; // дальше идти некуда
+      atPage++;
+    }
+
+    // 3) Сканируем до maxPages страниц, пока не наберём freshLimit новых.
+    for (let i = 0; i < maxPages; i++) {
+      const pageNum = atPage + i;
+      if (i > 0) {
+        const href = await nextPageHref(page, pageNum - 1);
+        await humanDelay();
+        url = href ? new URL(href, page.url()).toString() : directPageUrl(pageNum);
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      }
+      // total берём до ожидания карточек — он сразу в SSR и нужен для expected
+      const t = await readTotal(page);
+      if (total === null) total = t;
+      const n = await waitForCards(page, expectedCards(total, pageNum));
+      if (n === 0) {
         const title = await page.title();
         // Пустая выдача — это норм, всё остальное без карточек — подозрительно
         if (!/найдены|not found/i.test(title)) {
           throw new HhBlockedError(
-            `hh.ru не отдал выдачу (стр. ${p + 1}): title="${title}" url=${page.url()}`,
+            `hh.ru не отдал выдачу (стр. ${pageNum + 1}): title="${title}" url=${page.url()}`,
           );
         }
-        if (p === 0) total = res.total;
+        cursor = pageNum + 1; // за концом выдачи
         break;
       }
-      if (p === 0) total = res.total;
 
-      if (opts.exclude) {
-        // Только новые, и не больше freshLimit — дальше сканировать незачем
-        for (const v of res.vacancies) {
-          if (v.id && !opts.exclude.has(v.id)) fresh.push(v);
-          if (opts.freshLimit && fresh.length >= opts.freshLimit) break;
-        }
+      const cards = await extractCards(page);
+      // Только новые, и не больше freshLimit — дальше сканировать незачем
+      for (const v of cards) {
+        if (!v.id || (opts.exclude && opts.exclude.has(v.id))) continue;
+        fresh.push(v);
         if (opts.freshLimit && fresh.length >= opts.freshLimit) break;
-      } else {
-        fresh.push(...res.vacancies);
       }
-
-      if (p < params.maxPages - 1) await sleep(2000 + Math.random() * 2500);
+      if (opts.freshLimit && fresh.length >= opts.freshLimit) {
+        cursor = pageNum; // остановились посреди страницы — следующая попытка с неё же
+        break;
+      }
+      cursor = pageNum + 1; // страница разобрана полностью
     }
-    return { total, vacancies: fresh };
+    return { total, vacancies: fresh, nextPage: cursor };
   } finally {
     await page.close().catch(() => {});
   }

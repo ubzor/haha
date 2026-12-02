@@ -11,7 +11,7 @@
 import "dotenv/config";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_SEARCH, TG_OWNER_ID, TG_USER_IDS } from "./config.js";
+import { DEFAULT_MAX_PAGES, TG_OWNER_ID, TG_USER_IDS } from "./config.js";
 import { prisma } from "./db.js";
 
 const SEEN_FILE = fileURLToPath(new URL("../seen.json", import.meta.url));
@@ -29,10 +29,7 @@ async function main(): Promise<void> {
         // Владелец уже подписан до БД — не заставляем его /start заново.
         // Остальные активируются отправкой /start (и привяжутся к своему профилю).
         active: isOwner,
-        query: DEFAULT_SEARCH.query,
-        area: DEFAULT_SEARCH.area,
-        salary: DEFAULT_SEARCH.salary,
-        maxPages: DEFAULT_SEARCH.maxPages,
+        maxPages: DEFAULT_MAX_PAGES,
         profile: isOwner ? null : "user2",
       },
     });

@@ -1,8 +1,8 @@
 import "./proxy.js"; // должен быть первым: настраивает глобальный fetch до любых запросов
-import { TG_OWNER_ID, TG_TOKEN } from "./config.js";
+import { dayKey, TG_OWNER_ID, TG_TOKEN } from "./config.js";
 import { prisma } from "./db.js";
 import { BrowserOfflineError, HhBlockedError, closeAllProfiles, searchVacancies, type Vacancy } from "./hh.js";
-import { createBot, formatVacancy } from "./telegram.js";
+import { createBot, footerLine, sendNoPreview, sendVacancyBatch } from "./telegram.js";
 
 // Пер-юзерная блокировка: один /next за раз, повторные — «уже ищу»
 const busy = new Set<number>();
@@ -33,31 +33,45 @@ async function handleMore(chatId: number, n: number): Promise<void> {
     if (!u) return; // отписался, пока шёл /start или во время ожидания
 
     const seenRows = await prisma.seen.findMany({ where: { userId: u.id }, select: { vacancyId: true } });
-    const seen = new Set(seenRows.map((s) => s.vacancyId));
+    // NotInterested ⊆ Seen (отметить можно только присланное), но дедупликацию
+    // фиксируем явно: отфильтрованное не шлём никогда
+    const niRows = await prisma.notInterested.findMany({ where: { userId: u.id }, select: { vacancyId: true } });
+    const seen = new Set([...seenRows, ...niRows].map((s) => s.vacancyId));
 
-    const { total, vacancies } = await searchVacancies(
-      { query: u.query, area: u.area, salary: u.salary, maxPages: u.maxPages },
-      { profile: u.profile ?? "user1", exclude: seen, freshLimit: n },
+    // Первый запрос за день — снова с первой страницы (сверху свежие приоритетные),
+    // в течение дня идём вглубь от сохранённого курсора
+    const today = dayKey();
+    const startPage = u.lastSearchDay === today ? u.searchPage : 0;
+
+    const { total, vacancies, nextPage } = await searchVacancies(
+      u.maxPages,
+      { profile: u.profile ?? "user1", exclude: seen, freshLimit: n, startPage },
     );
     const pushed = vacancies.slice(0, n);
 
     if (pushed.length === 0) {
-      await bot.api.sendMessage(
+      await sendNoPreview(
+        bot.api,
         chatId,
-        "Новых вакансий в выдаче не нашлось. Попробуйте позже, поменяйте запрос (/search) или увеличьте /pages.",
+        `Новых вакансий не нашлось. Попробуйте позже.\n\n${footerLine(0, total)}`,
       );
     } else {
       // Сохраняем/обновляем карточки только то, что реально прислали
       for (const v of pushed) await upsertVacancy(v);
       await prisma.seen.createMany({ data: pushed.map((v) => ({ userId: u.id, vacancyId: v.id })) });
-      const body = pushed.map((v, i) => formatVacancy(v, i + 1)).join("\n\n");
-      await bot.api.sendMessage(chatId, `🆕 Новые вакансии (${pushed.length}):\n\n${body}`);
+      // По сообщению на вакансию (кнопка «не интересует» под каждой);
+      // сводка — отдельным сообщением в конце
+      await sendVacancyBatch(bot.api, chatId, pushed, footerLine(pushed.length, total));
     }
+
+    // Курсор сохраняем только после успешного поиска: при ошибке повтор
+    // продолжит с той же страницы.
+    await prisma.user.update({ where: { id: u.id }, data: { searchPage: nextPage, lastSearchDay: today } });
 
     await prisma.run.create({
       data: { userId: u.id, startedAt, durationMs: Date.now() - tStart, total, found: vacancies.length, pushed: pushed.length },
     });
-    console.log(`[hh] чат ${chatId}: /next ${n} — новых ${vacancies.length}, прислано ${pushed.length}`);
+    console.log(`[hh] чат ${chatId}: /next ${n} (стр. ${startPage}) — новых ${vacancies.length}, прислано ${pushed.length}, курсор ${nextPage}`);
   } catch (e) {
     const msg =
       e instanceof BrowserOfflineError

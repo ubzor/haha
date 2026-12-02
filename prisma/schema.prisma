@@ -14,19 +14,20 @@ model User {
   username  String?
   firstName String?
   active    Boolean  @default(true)
-  // параметры поиска hh.ru
-  query     String   @default("Full Stack JS/TS")
-  area      String   @default("") // id региона hh.ru, "" = все
-  salary    Int      @default(0) // мин. зарплата, 0 = без фильтра
-  maxPages  Int      @default(2)
+  // поиск hh.ru: фиксированные фильтры (см. HH_SEARCH_BASE в config.ts),
+  // здесь — только глубина обхода выдачи
+  maxPages      Int     @default(2) // сколько страниц сканировать за один /next
+  searchPage    Int     @default(0) // с какой страницы начнётся следующий /next (курсор)
+  lastSearchDay String? // локальная дата (YYYY-MM-DD) последнего /next: новый день → снова с 0
   // имя браузерного профиля (папка в PROFILES_DIR). null = профиль владельца (user1).
   // Один профиль = один залогиненный аккаунт hh.ru.
   profile   String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  seen Seen[]
-  runs Run[]
+  seen          Seen[]
+  runs          Run[]
+  notInterested NotInterested[]
 }
 
 // Все сфетченные вакансии (глобальный кэш, пересвеживается при каждом фетче).
@@ -41,7 +42,8 @@ model Vacancy {
   firstSeenAt DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  seenIn Seen[]
+  seenIn        Seen[]
+  notInterested NotInterested[]
 }
 
 // Кто какую вакансию уже получил. Дедупликация на подписчика, а не глобальная.
@@ -49,6 +51,20 @@ model Seen {
   userId    Int
   vacancyId String
   pushedAt  DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vacancy Vacancy @relation(fields: [vacancyId], references: [id], onDelete: Cascade)
+
+  @@id([userId, vacancyId])
+}
+
+// Кто какую вакансию отфильтровал кнопкой «не интересует». Как Seen —
+// на подписчика, а не глобально: другой пользователь её всё равно получит.
+// Таких вакансий /list не показывает, /next их не шлёт.
+model NotInterested {
+  userId    Int
+  vacancyId String
+  at        DateTime @default(now())
 
   user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   vacancy Vacancy @relation(fields: [vacancyId], references: [id], onDelete: Cascade)
