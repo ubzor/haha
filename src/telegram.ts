@@ -15,10 +15,18 @@ const HELP = [
   `/next [N] — прислать N новых вакансий (по умолчанию ${NEXT_DEFAULT})`,
   `/list [N] — просмотренные, не отфильтрованные (по умолчанию ${LIST_DEFAULT})`,
   "/stats — сколько в поиске, просмотрено, «не интересует» и «на рассмотрении»",
-  `/pages <число> — сколько страниц сканировать за один /next (1-10, по умолчанию ${DEFAULT_MAX_PAGES})`,
-  "/status — текущие параметры",
   "/stop — отписаться",
 ].join("\n");
+
+/** Меню команд бота — выпадающий список слева от поля ввода в Telegram. */
+const COMMANDS = [
+  { command: "start", description: "Подписаться" },
+  { command: "next", description: "Новые вакансии" },
+  { command: "list", description: "Просмотренные" },
+  { command: "stats", description: "Статистика и параметры" },
+  { command: "stop", description: "Отписаться" },
+  { command: "help", description: "Помощь" },
+];
 
 function describe(u: { maxPages: number; searchPage: number; lastSearchDay: string | null }): string {
   const cursor = u.lastSearchDay ? ` | курсор: стр. ${u.searchPage}` : "";
@@ -131,6 +139,13 @@ export function createBot(
       baseFetchConfig: {},
     },
   });
+
+  // Меню команд в поле ввода (setMyCommands). init() идемпотентен — тот же
+  // промис инициализации, который потом использует start().
+  void bot
+    .init()
+    .then(() => bot.api.setMyCommands(COMMANDS))
+    .catch((e) => console.error("[tg] не удалось задать меню команд:", e));
 
   const allowed = new Set(TG_USER_IDS);
 

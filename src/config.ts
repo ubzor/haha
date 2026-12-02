@@ -33,14 +33,17 @@ export const PROFILES_DIR = process.env.PROFILES_DIR
 
 // Фиксированный поиск hh.ru БЕЗ ключевых слов: персональная релевантность
 // залогиненного профиля + фильтры «удалённо · полная занятость ·
-// «Программист, разработчик» (professional_role=96) · за неделю».
+// «Программист, разработчик» (professional_role=96) · трудовой договор
+// (label=accept_labor_contract) · за неделю».
 // items_on_page=100 — только значения из UI hh.ru (20/50/100).
 export const HH_SEARCH_BASE =
   "https://hh.ru/search/vacancy?text=&salary=&professional_role=96&ored_clusters=true" +
-  "&enable_snippets=true&search_period=7&employment_form=FULL&work_format=REMOTE&items_on_page=100";
+  "&enable_snippets=true&search_period=7&employment_form=FULL&work_format=REMOTE" +
+  "&items_on_page=100&label=accept_labor_contract";
 
 /** Как подписываем фильтры в /status и сообщениях. */
-export const HH_FILTERS_LABEL = "удалённо · полная занятость · «Программист, разработчик» · за неделю";
+export const HH_FILTERS_LABEL =
+  "удалённо · полная занятость · «Программист, разработчик» · трудовой договор · за неделю";
 
 /** Карточек на странице выдачи (items_on_page в HH_SEARCH_BASE). */
 export const HH_CARDS_PER_PAGE = 100;
