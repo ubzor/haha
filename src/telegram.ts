@@ -184,10 +184,12 @@ export function formatVacancy(v: VacancyView, index: number): string {
 }
 
 /**
- * Rich-сообщение (Bot API 10.1): карточка тем же составом, а описание — в
- * сворачиваемом блоке <details> (по умолчанию свёрнуто, по клику — полное).
- * Лимит 32768, так что кладём ВСЁ, что влезает: описание режем только если
- * не влезает целиком; короче RICH_DESC_MIN — блок не показываем вовсе.
+ * Rich-сообщение (Bot API 10.1+): карточка тем же составом, а описание — в
+ * сворачиваемой цитате <blockquote expandable> (по умолчанию свёрнута —
+ * клиент показывает первые строки, по клику — полная; API 10.3+, без
+ * отдельного лимита на текст, действует лимит rich-сообщения 32768).
+ * Кладём ВСЁ, что влезает: описание режем только если не влезает целиком;
+ * короче RICH_DESC_MIN — блок не показываем вовсе.
  */
 export function formatVacancyRich(v: VacancyView, index: number): string {
   const { lines, desc } = vacancyParts(v, index);
@@ -196,7 +198,7 @@ export function formatVacancyRich(v: VacancyView, index: number): string {
   const urlLine = `<p><a href="${richEscape(v.url)}">${richEscape(v.url)}</a></p>`;
   const parts: string[] = [`<p>${body}</p>`];
   if (desc) {
-    const wrap = (t: string) => `<details><summary>📝 Описание</summary><p>${t}</p></details>`;
+    const wrap = (t: string) => `<blockquote expandable>${t}</blockquote>`;
     let esc = richEscape(desc).replace(/\n/g, "<br>");
     // сколько места на описание: всё сообщение минус остальной текст и обёртка
     const budget = RICH_MSG_LIMIT - `<p>${body}</p>`.length - urlLine.length - wrap("").length;
