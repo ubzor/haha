@@ -11,9 +11,6 @@
     "postinstall": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio",
-    "migrate:seen": "tsx src/migrate-seen.ts",
-    "migrate:details": "tsx src/migrate-details.ts",
-    "migrate:profile": "tsx src/migrate-profile.ts",
     "login:user1": "tsx src/login.ts user1",
     "login:user2": "tsx src/login.ts user2"
   },
