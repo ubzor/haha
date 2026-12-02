@@ -46,18 +46,115 @@ export interface VacancyView {
   experience: string | null;
   address: string | null;
   url: string;
+  /** JSON деталей страницы (VacancyDetails) — если собраны. */
+  details?: string | null;
 }
 
-/** Текст карточки в сообщении. */
+/** Лимит текстового сообщения Telegram (с запасом). */
+const TG_MSG_LIMIT = 4000;
+/** Длина текста описания в сообщении (первичная и после обреза). */
+const DESC_LEN = 1000;
+const DESC_LEN_SHORT = 300;
+/** Сколько скиллов показывать после обреза. */
+const SKILLS_CAP = 6;
+
+/** HTML → плоский текст (для сниппета описания). */
+function htmlToText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|ul|ol|h[1-6])>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "• ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/ ?\n ?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Обрезать текст до maxLen по границе слова, с «…». */
+function clip(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const cut = text.slice(0, maxLen);
+  const sp = cut.lastIndexOf(" ");
+  return (sp > 0 ? cut.slice(0, sp) : cut).trimEnd() + "…";
+}
+
+/** ISO → «ДД.ММ» (даты в сообщении). */
+function fmtDate(iso: string): string | null {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}`;
+}
+
+/**
+ * Текст карточки: показываем ВСЕ доступные данные (из details, если собраны);
+ * если не влезает в лимит — обрезаем по ступеням: описание → скиллы → жёсткий
+ * срез. Работает и для записи без details (старые данные) — как раньше.
+ */
 export function formatVacancy(v: VacancyView, index: number): string {
-  const salary = v.salary != null ? `${Number(v.salary).toLocaleString("ru-RU")} ₽/мес` : "зарплата не указана";
-  const parts = [`${index}. ${v.title}`];
-  if (v.employer) parts.push(v.employer);
-  parts.push(`💰 ${salary}`);
-  if (v.experience) parts.push(`📅 опыт ${v.experience} лет`);
-  if (v.address) parts.push(`📍 ${v.address}`);
-  parts.push(v.url);
-  return parts.join("\n");
+  let d: any = null;
+  if (v.details) {
+    try {
+      d = JSON.parse(v.details);
+    } catch {
+      d = null;
+    }
+  }
+  const build = (descLen: number, skillsCap: number | null): string => {
+    const parts: string[] = [`${index}. ${v.title}`];
+    const employer = d?.companyName || v.employer;
+    if (employer) parts.push(d?.companyRating ? `${employer} (рейтинг ${d.companyRating})` : employer);
+    // зарплата: rich-текст со страницы, фолбэк — число из карточки поиска
+    if (d?.salaryText) {
+      parts.push(`💰 ${d.salaryText}${d.payFrequency ? ` · выплаты ${d.payFrequency}` : ""}`);
+    } else if (v.salary != null) {
+      parts.push(`💰 ${Number(v.salary).toLocaleString("ru-RU")} ₽/мес`);
+    } else {
+      parts.push("💰 зарплата не указана");
+    }
+    // опыт + тип занятости одной строкой (из details — «3–6 лет», «не требуется»;
+    // из карточки — сырое «6+», поэтому там дописываем «лет»)
+    const expBits = [
+      d?.experience ? `опыт ${d.experience}` : v.experience ? `опыт ${v.experience} лет` : null,
+      d?.employmentType ?? null,
+    ].filter(Boolean);
+    if (expBits.length > 0) parts.push(`📅 ${expBits.join(" · ")}`);
+    if (d?.hiringFormats?.length) parts.push(`📋 оформление: ${d.hiringFormats.join(", ")}`);
+    const schedBits = [
+      d?.schedule ? `график ${d.schedule}` : null,
+      d?.workHours ? `${d.workHours} часов` : null,
+    ].filter(Boolean);
+    if (schedBits.length > 0) parts.push(`🕒 ${schedBits.join(" · ")}`);
+    const addrBits = [v.address ?? d?.address ?? null, d?.addressStreet ?? null, d?.workFormat ?? null].filter(Boolean);
+    if (addrBits.length > 0) parts.push(`📍 ${addrBits.join(" · ")}`);
+    if (d?.skills?.length > 0) {
+      const skills =
+        skillsCap != null && d.skills.length > skillsCap
+          ? `${d.skills.slice(0, skillsCap).join(", ")} (+${d.skills.length - skillsCap})`
+          : d.skills.join(", ");
+      parts.push(`🛠 ${skills}`);
+    }
+    const dateBits = [
+      d?.publishedAt && fmtDate(d.publishedAt) ? `опубликована ${fmtDate(d.publishedAt)}` : null,
+      d?.expiresAt && fmtDate(d.expiresAt) ? `отклики до ${fmtDate(d.expiresAt)}` : null,
+    ].filter(Boolean);
+    if (dateBits.length > 0) parts.push(`🗓 ${dateBits.join(" · ")}`);
+    if (d?.description) parts.push(`📝 ${clip(htmlToText(d.description), descLen)}`);
+    parts.push(v.url);
+    return parts.join("\n");
+  };
+  let msg = build(DESC_LEN, null);
+  if (msg.length > TG_MSG_LIMIT) msg = build(DESC_LEN_SHORT, null);
+  if (msg.length > TG_MSG_LIMIT) msg = build(DESC_LEN_SHORT, SKILLS_CAP);
+  if (msg.length > TG_MSG_LIMIT) msg = clip(msg, TG_MSG_LIMIT); // на практике недостижимо
+  return msg;
 }
 
 /** Сводка в конце /next: «новые N». Общий total по выдаче смотрим в /stats. */
@@ -120,6 +217,15 @@ export async function sendVacancyBatch(
       : undefined;
     await sendText(api, chatId, m.text, markup);
   }
+}
+
+/**
+ * Одна вакансия отдельным сообщением + кнопка «не интересует» — для потокового
+ * /next: шлём сразу после парсинга, не дожидаясь остального батча.
+ */
+export async function sendVacancyOne(api: Api, chatId: number, v: VacancyView, index: number): Promise<void> {
+  const markup = new InlineKeyboard([[{ text: NI_BUTTON, callback_data: `ni:${v.id}` }]]);
+  await sendText(api, chatId, formatVacancy(v, index), markup);
 }
 
 export function createBot(
@@ -294,24 +400,9 @@ export function createBot(
         `👀 просмотрено: ${seenCount}`,
         `❌ не интересует: ${niCount}`,
         `📋 на рассмотрении: ${Math.max(0, seenCount - niCount)}`,
+        describe(u), // фильтры + глубина /next + курсор (раньше — отдельный /status)
       ].join("\n"),
     );
-  });
-
-  bot.command("pages", async (ctx) => {
-    const u = await getUser(ctx);
-    if (!u) return;
-    const arg = (ctx.match ?? "").toString().trim();
-    const n = Number(arg);
-    if (!Number.isInteger(n) || n < 1 || n > 10) return ctx.reply("Формат: /pages <число от 1 до 10>");
-    await db.user.update({ where: { id: u.id }, data: { maxPages: n } });
-    void ctx.reply(`Страниц за один /next: ${n}`);
-  });
-
-  bot.command("status", async (ctx) => {
-    const u = await getUser(ctx);
-    if (!u) return;
-    void ctx.reply(describe(u));
   });
 
   bot.command("stop", async (ctx) => {

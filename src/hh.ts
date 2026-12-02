@@ -53,6 +53,12 @@ export interface SearchOptions {
   freshLimit?: number;
   /** С какой страницы начать (курсор из прошлого запуска). 0 = первая. */
   startPage?: number;
+  /**
+   * Поток: вызывается для каждой НОВОЙ вакансии сразу после сбора её деталей —
+   * вызывающий может сохранить/отправить её, не дожидаясь остального батча.
+   * Ошибка колбэка пробрасывается наружу (поиск считается проваленным).
+   */
+  onVacancy?: (v: Vacancy) => Promise<void> | void;
 }
 
 /** hh.ru отдал не выдачу (капча/антибот). */
@@ -498,6 +504,8 @@ export async function searchVacancies(
       } else {
         detailsFailed++;
       }
+      // Поток: передаём вакансию сразу (БД/Telegram), не дожидаясь батча
+      if (opts.onVacancy) await opts.onVacancy(v);
     }
     return { total, vacancies: fresh, nextPage: cursor, detailsFailed };
   } finally {

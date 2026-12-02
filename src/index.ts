@@ -2,7 +2,7 @@ import "./proxy.js"; // должен быть первым: настраивае
 import { dayKey, TG_OWNER_ID, TG_TOKEN } from "./config.js";
 import { prisma } from "./db.js";
 import { BrowserOfflineError, HhBlockedError, closeAllProfiles, peekTotal, searchVacancies, type Vacancy } from "./hh.js";
-import { createBot, footerLine, sendNoPreview, sendVacancyBatch } from "./telegram.js";
+import { createBot, footerLine, sendNoPreview, sendVacancyOne } from "./telegram.js";
 
 // Пер-юзерная блокировка: один /next за раз, повторные — «уже ищу»
 const busy = new Set<number>();
@@ -43,21 +43,32 @@ async function handleMore(chatId: number, n: number): Promise<void> {
     const today = dayKey();
     const startPage = u.lastSearchDay === today ? u.searchPage : 0;
 
+    // Поток: как только по вакансии собраны детали — сохраняем, отмечаем Seen
+    // и шлём СРАЗУ (не ждём остальных): первая приходит через ~20 с. Seen
+    // по одному — если бот упадёт посреди батча, присланные не продублируются.
+    let sent = 0;
     const { total, vacancies, nextPage, detailsFailed } = await searchVacancies(
       u.maxPages,
-      { profile: u.profile ?? "user1", exclude: seen, freshLimit: n, startPage },
+      {
+        profile: u.profile ?? "user1",
+        exclude: seen,
+        freshLimit: n,
+        startPage,
+        onVacancy: async (v) => {
+          sent++;
+          await upsertVacancy(v);
+          await prisma.seen.create({ data: { userId: u.id, vacancyId: v.id } });
+          await sendVacancyOne(bot.api, chatId, v, sent);
+        },
+      },
     );
     const pushed = vacancies.slice(0, n);
 
     if (pushed.length === 0) {
       await sendNoPreview(bot.api, chatId, "Новых вакансий не нашлось. Попробуйте позже.");
     } else {
-      // Сохраняем/обновляем карточки только то, что реально прислали
-      for (const v of pushed) await upsertVacancy(v);
-      await prisma.seen.createMany({ data: pushed.map((v) => ({ userId: u.id, vacancyId: v.id })) });
-      // По сообщению на вакансию (кнопка «не интересует» под каждой);
-      // сводка — отдельным сообщением в конце
-      await sendVacancyBatch(bot.api, chatId, pushed, footerLine(pushed.length));
+      // Сводка — отдельным сообщением в самом конце
+      await sendNoPreview(bot.api, chatId, footerLine(sent));
     }
 
     // Курсор сохраняем только после успешного поиска: при ошибке повтор
